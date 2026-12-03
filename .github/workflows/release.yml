@@ -1,451 +1,144 @@
-# Copyright 2025 The ChaosBlade Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 name: Release
 
 on:
-  push:
-    branches:
-      - '1.8.2'
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g., 1.8.2)'
+        description: Test overlay version
         required: true
         type: string
+        default: '1.8.3'
       publish:
-        description: 'Publish images and GitHub Release (false builds artifacts only)'
-        required: false
+        description: Leave false for this artifact-only workflow
         type: boolean
-        default: true
+        default: false
       draft:
-        description: 'Create as draft release'
-        required: false
+        description: Leave false for this artifact-only workflow
         type: boolean
         default: false
 
-env:
-  GO_VERSION: '1.25'
-  JAVA_VERSION: '11'
-  REGISTRY: 'ghcr.io'
-  IMAGE_NAME: 'bennie-asi/chaosblade'
-  BLADE_EXEC_JVM_PROJECT: 'https://github.com/bennie-asi/chaosblade-exec-jvm.git'
-  BLADE_EXEC_JVM_BRANCH: 'v1.8.1'
-  BLADE_OPERATOR_PROJECT: 'https://github.com/bennie-asi/chaosblade-operator.git'
-  BLADE_OPERATOR_BRANCH: 'v1.8.1'
-
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
-  # 多平台构建任务 - 在对应原生平台编译
-  build-multi-platform:
-    name: Build - ${{ matrix.os }}-${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-
-    strategy:
-      matrix:
-        include:
-          - os: linux
-            arch: amd64
-            target: linux_amd64
-            runner: ubuntu-latest
-          - os: linux
-            arch: arm64
-            target: linux_arm64
-            runner: ubuntu-24.04-arm
-            use_docker: true
-          - os: darwin
-            arch: amd64
-            target: darwin_amd64
-            runner: macos-latest
-          - os: darwin
-            arch: arm64
-            target: darwin_arm64
-            runner: macos-latest
-
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.version.outputs.tag }}
-      package-path: ${{ steps.package.outputs.package-path }}
-      package-name: ${{ steps.package.outputs.package-name }}
+  linux-amd64-test-overlay:
+    if: github.repository == 'qq1007924970-lab/chaosblade'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLADE_VERSION: ${{ inputs.version }}
+      REQUEST_PUBLISH: ${{ inputs.publish }}
+      REQUEST_DRAFT: ${{ inputs.draft }}
+      CLI_SHA: 8e7782e5cfc7e5c3f8fb8d77590c258e986e97ed
+      EXEC_OS_SHA: c5ffecf16edc44dd551c82e5d72e7df8ba8413dc
+      OPERATOR_SHA: ea6bd5de5b9712cbdc04a1fbea0de19fcd9cd7b4
+      GOOS: linux
+      GOARCH: amd64
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOMAXPROCS: '4'
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Validate test build inputs
+        run: |
+          set -euo pipefail
+          if [[ "$BLADE_VERSION" != '1.8.3' || "$REQUEST_PUBLISH" != false || "$REQUEST_DRAFT" != false ]]; then
+            echo 'Select version 1.8.3 with publish and draft both false.'
+            exit 1
+          fi
 
-      - name: Checkout MySQL middleware
+      - name: Checkout CLI
         uses: actions/checkout@v4
         with:
-          repository: bennie-asi/chaosblade-exec-middleware
-          ref: 48b28c63f6753714956fc3fd4102ccd4a58c5ccf
-          path: .middleware-source
+          repository: qq1007924970-lab/chaosblade
+          ref: ${{ env.CLI_SHA }}
+          path: sources/cli
+          persist-credentials: false
+
+      - name: Checkout exec-os
+        uses: actions/checkout@v4
+        with:
+          repository: qq1007924970-lab/chaosblade-exec-os
+          ref: ${{ env.EXEC_OS_SHA }}
+          path: sources/exec-os
+          persist-credentials: false
+
+      - name: Checkout Operator
+        uses: actions/checkout@v4
+        with:
+          repository: qq1007924970-lab/chaosblade-operator
+          ref: ${{ env.OPERATOR_SHA }}
+          path: sources/operator
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version: '1.26.11'
+          cache-dependency-path: |
+            sources/cli/go.sum
+            sources/exec-os/go.sum
+            sources/operator/go.sum
 
-      - name: Set up Java
-        uses: actions/setup-java@v4
-        with:
-          java-version: ${{ env.JAVA_VERSION }}
-          distribution: 'temurin'
-
-      - name: Cache Go modules
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
-
-      - name: Cache Maven dependencies
-        uses: actions/cache@v4
-        with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            ${{ runner.os }}-maven-
-        continue-on-error: true
-
-      - name: Get version information
-        id: version
+      - name: Build Linux amd64 overlay
+        shell: bash
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            VERSION="${{ github.event.inputs.version }}"
-            TAG="v$VERSION"
-          elif [[ "$GITHUB_REF" == refs/heads/* ]]; then
-            VERSION="$(cat .blade-version)"
-            TAG="v$VERSION"
-          else
-            TAG="${{ github.ref_name }}"
-            VERSION="${TAG#v}"
-          fi
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "Version: $VERSION, Tag: $TAG"
+          set -euo pipefail
+          sources="$GITHUB_WORKSPACE/sources"
+          overlay="$RUNNER_TEMP/chaosblade-1.8.3-test-overlay-linux-amd64"
+          output="$GITHUB_WORKSPACE/test-artifacts"
+          install -d "$overlay/bin" "$overlay/yaml" "$overlay/deploy/helm" "$output"
+          [[ "$(git -C "$sources/cli" rev-parse HEAD)" == "$CLI_SHA" ]]
+          [[ "$(git -C "$sources/exec-os" rev-parse HEAD)" == "$EXEC_OS_SHA" ]]
+          [[ "$(git -C "$sources/operator" rev-parse HEAD)" == "$OPERATOR_SHA" ]]
 
-      - name: Set environment variables
-        run: |
-          echo "BLADE_VERSION=${{ steps.version.outputs.version }}" >> $GITHUB_ENV
-          echo "BUILD_TARGET=${{ matrix.target }}" >> $GITHUB_ENV
-          # 不设置 GOOS 和 GOARCH，让 Go 使用当前运行环境的原生架构
-          echo "Using native platform: $(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m)"
-          # 设置 Maven 选项以支持 Lombok 与 Java 的兼容性
-          echo "MAVEN_OPTS=--add-opens jdk.compiler/com.sun.tools.javac.processing=ALL-UNNAMED --add-opens jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED --add-opens jdk.compiler/com.sun.tools.javac.tree=ALL-UNNAMED --add-opens jdk.compiler/com.sun.tools.javac.code=ALL-UNNAMED --add-opens jdk.compiler/com.sun.tools.javac.comp=ALL-UNNAMED --add-opens jdk.compiler/com.sun.tools.javac.file=ALL-UNNAMED --add-opens jdk.compiler/com.sun.tools.javac.main=ALL-UNNAMED --add-opens jdk.compiler/com.sun.tools.javac.model=ALL-UNNAMED --add-opens jdk.compiler/com.sun.tools.javac.parser=ALL-UNNAMED --add-opens jdk.compiler/com.sun.tools.javac.jvm=ALL-UNNAMED" >> $GITHUB_ENV
-      - name: Set up Docker Buildx (for ARM64)
-        if: matrix.use_docker == true
-        uses: docker/setup-buildx-action@v3
+          stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          cli_stamp="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          go_version="$(go env GOVERSION)"
+          version_pkg="github.com/chaosblade-io/chaosblade/version"
+          os_version_pkg="github.com/chaosblade-io/chaosblade-exec-os/version"
+          operator_version_pkg="github.com/chaosblade-io/chaosblade-operator/version"
+          cli_flags="-s -w -X=$version_pkg.Ver=$BLADE_VERSION -X=$version_pkg.GitCommit=$CLI_SHA -X=$version_pkg.GitBranch=codex/p348-860-multiselect -X '$version_pkg.BuildTime=$cli_stamp' -X=$os_version_pkg.BladeVersion=$BLADE_VERSION -X=$os_version_pkg.GitCommit=$EXEC_OS_SHA"
+          os_flags="-s -w -X=$os_version_pkg.BladeVersion=$BLADE_VERSION -X=$os_version_pkg.GitCommit=$EXEC_OS_SHA -X=$os_version_pkg.BuildTime=$stamp"
+          operator_flags="-X=$operator_version_pkg.Version=$BLADE_VERSION -X=$operator_version_pkg.Product=community -X=$operator_version_pkg.BuildTime=$stamp -X=$operator_version_pkg.GitCommit=$OPERATOR_SHA -X=$operator_version_pkg.GitBranch=codex/p348-860-multiselect -X=$operator_version_pkg.GoVersion=$go_version -X=$operator_version_pkg.Platform=linux/amd64 -X=$operator_version_pkg.CombinedVersion=$BLADE_VERSION,community"
 
-      - name: Install dependencies
-        run: |
-          if [[ "${{ matrix.os }}" == "linux" ]]; then
-            sudo apt-get update
-            sudo apt-get install -y musl-tools upx-ucl
-          elif [[ "${{ matrix.os }}" == "darwin" ]]; then
-            if ! command -v upx &> /dev/null; then
-              brew install upx
-            else
-              echo "UPX already installed"
-            fi
-          fi
+          (
+            cd "$sources/exec-os"
+            go build -p 4 -mod=readonly -trimpath -ldflags "$os_flags" -o "$overlay/bin/chaos_os" ./main.go
+            go run -p 4 -mod=readonly ./build/spec.go "$overlay/yaml/chaosblade-os-spec-1.8.3.yaml"
+            install -m 0755 extra/tc/linux_amd64/tc "$overlay/bin/tc"
+          )
+          (
+            cd "$sources/cli"
+            cp go.mod build-local.mod
+            cp go.sum build-local.sum
+            go mod edit -modfile=build-local.mod -replace="github.com/chaosblade-io/chaosblade-exec-os=../exec-os"
+            go build -p 4 -mod=mod -modfile=build-local.mod -trimpath -ldflags "$cli_flags" -o "$overlay/blade" ./cli
+          )
+          (
+            cd "$sources/operator"
+            cp go.mod build-local.mod
+            cp go.sum build-local.sum
+            go mod edit -modfile=build-local.mod -replace="github.com/chaosblade-io/chaosblade-exec-os=../exec-os"
+            go build -p 4 -mod=mod -modfile=build-local.mod -trimpath -ldflags "$operator_flags" -o "$overlay/bin/chaosblade-operator" ./cmd/manager
+            cp -a deploy/helm/chaosblade-operator "$overlay/deploy/helm/"
+          )
 
-      - name: Build all components
-        run: |
-          echo "Building ChaosBlade for ${{ matrix.target }} with all modules..."
-          echo "Current platform: $(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m)"
-          echo "Target platform: ${{ matrix.target }}"
-          echo "Building for target platform: ${{ matrix.target }}"
-          CGO_ENABLED=0 make ${{ matrix.target }} MODULES=all BLADE_EXEC_MIDDLEWARE_SOURCE="$GITHUB_WORKSPACE/.middleware-source"
-          echo "Build completed successfully for ${{ matrix.target }}"
+          (
+            cd "$overlay"
+            printf 'cli %s\nexec-os %s\noperator %s\n' "$CLI_SHA" "$EXEC_OS_SHA" "$OPERATOR_SHA" > SOURCE-COMMITS
+            printf 'version=%s\nplatform=linux/amd64\ngo=%s\ncli=%s\nexec-os=%s\noperator=%s\nworkflow_run=%s\nworkflow_attempt=%s\n' \
+              "$BLADE_VERSION" "$go_version" "$CLI_SHA" "$EXEC_OS_SHA" "$OPERATOR_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > PROVENANCE.txt
+            sha256sum blade bin/chaos_os bin/tc bin/chaosblade-operator yaml/chaosblade-os-spec-1.8.3.yaml > SHA256SUMS
+          )
+          tar -C "$overlay" --sort=name --owner=0 --group=0 --numeric-owner \
+            -czf "$output/chaosblade-1.8.3-test-overlay-linux-amd64.tar.gz" .
 
-      - name: Verify build output
-        run: |
-          echo "Verifying build output for ${{ matrix.target }}..."
-          if [[ -d "target/chaosblade-${{ steps.version.outputs.version }}-${{ matrix.target }}" ]]; then
-            echo "✅ Build directory exists"
-            echo "Directory contents:"
-            ls -la "target/chaosblade-${{ steps.version.outputs.version }}-${{ matrix.target }}/"
-
-            # 检查关键文件
-            if [[ -f "target/chaosblade-${{ steps.version.outputs.version }}-${{ matrix.target }}/blade" ]]; then
-              echo "✅ blade binary exists"
-              file "target/chaosblade-${{ steps.version.outputs.version }}-${{ matrix.target }}/blade"
-            else
-              echo "❌ blade binary not found"
-              exit 1
-            fi
-          else
-            echo "❌ Build directory not found"
-            exit 1
-          fi
-
-      - name: Generate package
-        id: package
-        run: |
-          SPEC="target/chaosblade-${{ steps.version.outputs.version }}-${{ matrix.target }}/yaml/chaosblade-middleware-spec-${{ steps.version.outputs.version }}.yaml"
-          test -s "target/chaosblade-${{ steps.version.outputs.version }}-${{ matrix.target }}/bin/chaos_middleware"
-          grep -q 'mysql-server' "$SPEC"
-          grep -q 'max-connections' "$SPEC"
-          grep -q 'connection-exhaustion' "$SPEC"
-          PACKAGE_NAME="chaosblade-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz"
-          PACKAGE_PATH="target/$PACKAGE_NAME"
-
-          # 检查 tar.gz 文件是否已生成
-          if [[ -f "$PACKAGE_PATH" ]]; then
-            echo "✅ Package already exists: $PACKAGE_PATH"
-          else
-            echo "❌ Package not found: $PACKAGE_PATH"
-            echo "Available files in target/:"
-            ls -la target/
-            exit 1
-          fi
-
-          echo "package-name=$PACKAGE_NAME" >> $GITHUB_OUTPUT
-          echo "package-path=$PACKAGE_PATH" >> $GITHUB_OUTPUT
-
-          # 显示包信息
-          echo "Package information:"
-          ls -lh "$PACKAGE_PATH"
-          file "$PACKAGE_PATH"
-
-      - name: Upload build artifacts
+      - name: Upload test overlay
         uses: actions/upload-artifact@v4
         with:
-          name: chaosblade-${{ steps.version.outputs.version }}-${{ matrix.target }}
-          path: ${{ steps.package.outputs.package-path }}
-          retention-days: 30
-
-  # Docker 镜像构建任务
-  build-images:
-    name: Build Docker Images
-    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish)
-    runs-on: ubuntu-latest
-    needs: [ build-multi-platform ]
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Debug permissions
-        run: |
-          echo "GitHub Actor: ${{ github.actor }}"
-          echo "Repository: ${{ github.repository }}"
-          echo "Registry: ${{ env.REGISTRY }}"
-          echo "Image Name: ${{ env.IMAGE_NAME }}"
-          echo "Version: ${{ needs.build-multi-platform.outputs.version }}"
-          echo "Full image name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-tool:${{ needs.build-multi-platform.outputs.version }}"
-
-      - name: Download Linux AMD64 artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: chaosblade-${{ needs.build-multi-platform.outputs.version }}-linux_amd64
-          path: artifacts/linux_amd64
-
-      - name: Download Linux ARM64 artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: chaosblade-${{ needs.build-multi-platform.outputs.version }}-linux_arm64
-          path: artifacts/linux_arm64
-
-      - name: Prepare artifacts for image build
-        run: |
-          # 创建目标目录结构
-          mkdir -p target/chaosblade-${{ needs.build-multi-platform.outputs.version }}-linux_amd64
-          mkdir -p target/chaosblade-${{ needs.build-multi-platform.outputs.version }}-linux_arm64
-
-          # 解压 Linux AMD64 包
-          tar -xzf artifacts/linux_amd64/*.tar.gz -C target/
-
-          # 解压 Linux ARM64 包
-          tar -xzf artifacts/linux_arm64/*.tar.gz -C target/
-
-          # 显示目录结构
-          echo "Linux AMD64 contents:"
-          ls -la target/chaosblade-${{ needs.build-multi-platform.outputs.version }}-linux_amd64/
-          echo "Linux ARM64 contents:"
-          ls -la target/chaosblade-${{ needs.build-multi-platform.outputs.version }}-linux_arm64/
-
-          # 显示版本信息和标签策略
-          echo "Version: ${{ needs.build-multi-platform.outputs.version }}"
-          if [[ "${{ needs.build-multi-platform.outputs.version }}" == *"dev"* ]]; then
-            echo "🔧 Development version detected - will NOT tag as 'latest'"
-          else
-            echo "🚀 Release version detected - will tag as 'latest'"
-          fi
-
-      - name: Build and push Linux AMD64 image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: build/image/blade/Dockerfile
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-tool:${{ needs.build-multi-platform.outputs.version }}
-            ${{ !contains(needs.build-multi-platform.outputs.version, 'dev') && format('{0}/{1}-tool:latest', env.REGISTRY, env.IMAGE_NAME) || '' }}
-          build-args: |
-            BLADE_VERSION=${{ needs.build-multi-platform.outputs.version }}
-            GOOS=linux
-            GOARCH=amd64
-          platforms: linux/amd64
-
-      - name: Build and push Linux ARM64 image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: build/image/blade_arm/Dockerfile
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-tool-arm64:${{ needs.build-multi-platform.outputs.version }}
-            ${{ !contains(needs.build-multi-platform.outputs.version, 'dev') && format('{0}/{1}-tool-arm64:latest', env.REGISTRY, env.IMAGE_NAME) || '' }}
-          build-args: |
-            BLADE_VERSION=${{ needs.build-multi-platform.outputs.version }}
-            GOOS=linux
-            GOARCH=arm64
-          platforms: linux/arm64
-
-  # 创建 GitHub Release
-  create-release:
-    name: Create GitHub Release
-    runs-on: ubuntu-latest
-    needs: [ build-multi-platform, build-images ]
-    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish)
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts/
-
-      - name: Prepare release assets
-        run: |
-          # 创建发布目录
-          mkdir -p release-assets
-
-          # 复制所有平台的包
-          for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do
-            artifact_dir="artifacts/chaosblade-${{ needs.build-multi-platform.outputs.version }}-$platform"
-            if [[ -d "$artifact_dir" ]]; then
-              cp "$artifact_dir"/*.tar.gz "release-assets/"
-              echo "✅ Copied $platform package"
-            else
-              echo "❌ Missing $platform package"
-            fi
-          done
-
-          # 显示发布资产
-          echo "Release assets:"
-          ls -la release-assets/
-
-          # 生成校验和
-          cd release-assets
-          sha256sum *.tar.gz > checksums.txt
-          echo "Generated checksums:"
-          cat checksums.txt
-
-      - name: Generate release notes
-        run: |
-          cat > release-assets/RELEASE_NOTES.md << 'EOF'
-
-          ### 📦 Downloads
-          Choose the appropriate package for your platform:
-
-          **Full Package (All Components):**
-          - **Linux AMD64**: `chaosblade-${{ needs.build-multi-platform.outputs.version }}-linux_amd64.tar.gz` - For 64-bit Linux systems
-          - **Linux ARM64**: `chaosblade-${{ needs.build-multi-platform.outputs.version }}-linux_arm64.tar.gz` - For ARM64 Linux systems
-          - **Darwin AMD64**: `chaosblade-${{ needs.build-multi-platform.outputs.version }}-darwin_amd64.tar.gz` - For Intel-based macOS
-          - **Darwin ARM64**: `chaosblade-${{ needs.build-multi-platform.outputs.version }}-darwin_arm64.tar.gz` - For Apple Silicon macOS
-
-          **Docker Images:**
-          - **Linux AMD64**:
-              `ghcr.io/bennie-asi/chaosblade-tool:${{ needs.build-multi-platform.outputs.version }}`
-              `ghcr.io/bennie-asi/chaosblade-operator:${{ needs.build-multi-platform.outputs.version }}`
-          - **Linux ARM64**:
-              `ghcr.io/bennie-asi/chaosblade-tool-arm64:${{ needs.build-multi-platform.outputs.version }}`
-              `ghcr.io/bennie-asi/chaosblade-operator-arm64:${{ needs.build-multi-platform.outputs.version }}`
-
-          ### 🔧 Installation
-
-          **From Package:**
-          ```bash
-          # Extract and install
-          tar -xzf chaosblade-${{ needs.build-multi-platform.outputs.version }}-[platform].tar.gz
-          cd chaosblade-${{ needs.build-multi-platform.outputs.version }}-[platform]
-
-          # Verify installation
-          blade version
-          ```
-
-          ### For Kubernetes
-          #### Install
-          ```
-          curl -LO https://github.com/bennie-asi/chaosblade-operator/releases/download/v${{ needs.build-multi-platform.outputs.version }}/chaosblade-operator-amd64-${{ needs.build-multi-platform.outputs.version }}.tgz
-          helm install chaosblade-operator ./chaosblade-operator-amd64-${{ needs.build-multi-platform.outputs.version }}.tgz --namespace chaosblade --create-namespace
-          ```
-          Default image repositories are `ghcr.io/bennie-asi/chaosblade-tool` and `ghcr.io/bennie-asi/chaosblade-operator`.
-          #### Uninstall
-          ```
-          helm uninstall chaosblade-operator --namespace chaosblade
-          ```
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: v${{ needs.build-multi-platform.outputs.version }}
-          draft: ${{ github.event.inputs.draft == 'true' }}
-          body_path: release-assets/RELEASE_NOTES.md
-          prerelease: false
-          generate_release_notes: true
-          files: |
-            release-assets/*.tar.gz
-            release-assets/checksums.txt
-          tag_name: ${{ needs.build-multi-platform.outputs.tag }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-  # 清理任务
-  cleanup:
-    name: Cleanup
-    runs-on: ubuntu-latest
-    needs: [ build-multi-platform, build-images, create-release ]
-    if: always()
-
-    steps:
-      - name: Clean up artifacts
-        run: |
-          echo "Cleaning up build artifacts..."
-          # 这里可以添加清理逻辑，比如删除临时文件等
-          echo "Cleanup completed"
+          name: chaosblade-1.8.3-test-overlay-linux-amd64
+          path: test-artifacts/chaosblade-1.8.3-test-overlay-linux-amd64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
