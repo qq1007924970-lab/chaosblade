@@ -29,7 +29,7 @@ jobs:
       BLADE_VERSION: ${{ inputs.version }}
       REQUEST_PUBLISH: ${{ inputs.publish }}
       REQUEST_DRAFT: ${{ inputs.draft }}
-      CLI_SHA: 8e7782e5cfc7e5c3f8fb8d77590c258e986e97ed
+      CLI_SHA: d3ce0e439b3270800cb0eb4a953c6156791b2008
       EXEC_OS_SHA: c5ffecf16edc44dd551c82e5d72e7df8ba8413dc
       OPERATOR_SHA: ea6bd5de5b9712cbdc04a1fbea0de19fcd9cd7b4
       GOOS: linux
@@ -113,6 +113,7 @@ jobs:
             cp go.mod build-local.mod
             cp go.sum build-local.sum
             go mod edit -modfile=build-local.mod -replace="github.com/chaosblade-io/chaosblade-exec-os=../exec-os"
+            go test -count=1 -p 4 -mod=mod -modfile=build-local.mod ./exec/kubernetes ./cli/cmd
             go build -p 4 -mod=mod -modfile=build-local.mod -trimpath -ldflags "$cli_flags" -o "$overlay/blade" ./cli
           )
           (
