@@ -123,7 +123,7 @@ jobs:
           tar -xJf "$source_name"
           cd "strace-$STRACE_VERSION"
           LDFLAGS='-static -pthread' ./configure --enable-mpers=no --with-libunwind=no --with-libdw=no
-          make -j4 -C src strace
+          make -j4
           install -m 0755 src/strace "$overlay/bin/strace"
           strip "$overlay/bin/strace"
           install -m 0644 COPYING "$overlay/licenses/strace-COPYING"
