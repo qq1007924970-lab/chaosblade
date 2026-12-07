@@ -1,0 +1,172 @@
+name: ChaosBlade 1.8.3 ARM64 test artifacts
+
+on:
+  push:
+    branches:
+      - codex/p348-860-arm64-1.8.3-actions
+    paths:
+      - .github/workflows/arm64-test-overlay.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-arm64-test-overlay:
+    if: github.repository == 'qq1007924970-lab/chaosblade'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      BLADE_VERSION: '1.8.3'
+      CLI_SHA: d3ce0e439b3270800cb0eb4a953c6156791b2008
+      EXEC_OS_SHA: c5ffecf16edc44dd551c82e5d72e7df8ba8413dc
+      OPERATOR_SHA: ea6bd5de5b9712cbdc04a1fbea0de19fcd9cd7b4
+      STRACE_VERSION: '6.18'
+      STRACE_SHA256: '0ad5dcba973a69e779650ef1cb335b12ee60716fc7326609895bd33e6d2a7325'
+      GOOS: linux
+      GOARCH: arm64
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOMAXPROCS: '4'
+      LC_ALL: C.UTF-8
+
+    steps:
+      - name: Checkout CLI
+        uses: actions/checkout@v4
+        with:
+          repository: qq1007924970-lab/chaosblade
+          ref: ${{ env.CLI_SHA }}
+          path: sources/cli
+          persist-credentials: false
+
+      - name: Checkout exec-os
+        uses: actions/checkout@v4
+        with:
+          repository: qq1007924970-lab/chaosblade-exec-os
+          ref: ${{ env.EXEC_OS_SHA }}
+          path: sources/exec-os
+          persist-credentials: false
+
+      - name: Checkout Operator
+        uses: actions/checkout@v4
+        with:
+          repository: qq1007924970-lab/chaosblade-operator
+          ref: ${{ env.OPERATOR_SHA }}
+          path: sources/operator
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: |
+            sources/cli/go.sum
+            sources/exec-os/go.sum
+            sources/operator/go.sum
+
+      - name: Build native Linux ARM64 overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          sources="$GITHUB_WORKSPACE/sources"
+          overlay="$RUNNER_TEMP/chaosblade-1.8.3-test-overlay-linux-arm64"
+          install -d "$overlay/bin" "$overlay/yaml" "$overlay/deploy/helm" "$overlay/licenses"
+          test "$(git -C "$sources/cli" rev-parse HEAD)" = "$CLI_SHA"
+          test "$(git -C "$sources/exec-os" rev-parse HEAD)" = "$EXEC_OS_SHA"
+          test "$(git -C "$sources/operator" rev-parse HEAD)" = "$OPERATOR_SHA"
+
+          stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          cli_stamp="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          go_version="$(go env GOVERSION)"
+          version_pkg="github.com/chaosblade-io/chaosblade/version"
+          os_version_pkg="github.com/chaosblade-io/chaosblade-exec-os/version"
+          operator_version_pkg="github.com/chaosblade-io/chaosblade-operator/version"
+          cli_flags="-s -w -X=$version_pkg.Ver=$BLADE_VERSION -X=$version_pkg.GitCommit=$CLI_SHA -X=$version_pkg.GitBranch=codex/p348-860-multiselect -X '$version_pkg.BuildTime=$cli_stamp' -X=$os_version_pkg.BladeVersion=$BLADE_VERSION -X=$os_version_pkg.GitCommit=$EXEC_OS_SHA"
+          os_flags="-s -w -X=$os_version_pkg.BladeVersion=$BLADE_VERSION -X=$os_version_pkg.GitCommit=$EXEC_OS_SHA -X=$os_version_pkg.BuildTime=$stamp"
+          operator_flags="-X=$operator_version_pkg.Version=$BLADE_VERSION -X=$operator_version_pkg.Product=community -X=$operator_version_pkg.BuildTime=$stamp -X=$operator_version_pkg.GitCommit=$OPERATOR_SHA -X=$operator_version_pkg.GitBranch=codex/p348-860-multiselect -X=$operator_version_pkg.GoVersion=$go_version -X=$operator_version_pkg.Platform=linux/arm64 -X=$operator_version_pkg.CombinedVersion=$BLADE_VERSION,community"
+
+          (
+            cd "$sources/exec-os"
+            go build -p 4 -mod=readonly -trimpath -ldflags "$os_flags" -o "$overlay/bin/chaos_os" ./main.go
+            go run -p 4 -mod=readonly ./build/spec.go "$overlay/yaml/chaosblade-os-spec-1.8.3.yaml"
+            install -m 0755 extra/tc/linux_arm64/tc "$overlay/bin/tc"
+          )
+          (
+            cd "$sources/cli"
+            cp go.mod build-local.mod
+            cp go.sum build-local.sum
+            go mod edit -modfile=build-local.mod -replace="github.com/chaosblade-io/chaosblade-exec-os=../exec-os"
+            go test -count=1 -p 4 -mod=mod -modfile=build-local.mod ./exec/kubernetes ./cli/cmd
+            go build -p 4 -mod=mod -modfile=build-local.mod -trimpath -ldflags "$cli_flags" -o "$overlay/blade" ./cli
+          )
+          (
+            cd "$sources/operator"
+            cp go.mod build-local.mod
+            cp go.sum build-local.sum
+            go mod edit -modfile=build-local.mod -replace="github.com/chaosblade-io/chaosblade-exec-os=../exec-os"
+            go build -p 4 -mod=mod -modfile=build-local.mod -trimpath -ldflags "$operator_flags" -o "$overlay/bin/chaosblade-operator" ./cmd/manager
+            cp -a deploy/helm/chaosblade-operator-arm64 "$overlay/deploy/helm/"
+          )
+
+      - name: Build static ARM64 strace
+        shell: bash
+        run: |
+          set -euo pipefail
+          overlay="$RUNNER_TEMP/chaosblade-1.8.3-test-overlay-linux-arm64"
+          source_name="strace-$STRACE_VERSION.tar.xz"
+          source_url="https://github.com/strace/strace/releases/download/v$STRACE_VERSION/$source_name"
+          source_dir="$(mktemp -d)"
+          cd "$source_dir"
+          curl --fail --silent --show-error --location --retry 3 "$source_url" --output "$source_name"
+          printf '%s  %s\n' "$STRACE_SHA256" "$source_name" | sha256sum --check
+          tar -xJf "$source_name"
+          cd "strace-$STRACE_VERSION"
+          LDFLAGS='-static -pthread' ./configure --enable-mpers=no --with-libunwind=no --with-libdw=no
+          make -j4 -C src strace
+          install -m 0755 src/strace "$overlay/bin/strace"
+          strip "$overlay/bin/strace"
+          install -m 0644 COPYING "$overlay/licenses/strace-COPYING"
+          printf '%s\nSHA256 %s\n' "$source_url" "$STRACE_SHA256" > "$overlay/licenses/strace-SOURCE"
+
+      - name: Verify ARM64 executables and archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          overlay="$RUNNER_TEMP/chaosblade-1.8.3-test-overlay-linux-arm64"
+          output="$GITHUB_WORKSPACE/test-artifacts"
+          install -d "$output"
+          cd "$overlay"
+          for binary in blade bin/chaos_os bin/tc bin/strace bin/chaosblade-operator; do
+            file "$binary"
+            readelf -h "$binary" | grep -E 'Machine:[[:space:]]+AArch64$'
+          done
+          if readelf -l bin/strace | grep -F 'INTERP'; then
+            echo 'strace must be statically linked'
+            exit 1
+          fi
+          bin/strace -V
+          version_dir="$(mktemp -d)"
+          (
+            cd "$version_dir"
+            "$overlay/blade" version
+          ) | tee "$output/blade-version-arm64.log"
+          grep -F '1.8.3' "$output/blade-version-arm64.log"
+          grep -F "$CLI_SHA" "$output/blade-version-arm64.log"
+          printf 'cli %s\nexec-os %s\noperator %s\n' "$CLI_SHA" "$EXEC_OS_SHA" "$OPERATOR_SHA" > SOURCE-COMMITS
+          printf 'version=%s\nplatform=linux/arm64\ngo=%s\ncli=%s\nexec-os=%s\noperator=%s\nstrace=%s\nworkflow_run=%s\nworkflow_attempt=%s\n' \
+            "$BLADE_VERSION" "$(go env GOVERSION)" "$CLI_SHA" "$EXEC_OS_SHA" "$OPERATOR_SHA" "$STRACE_VERSION" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > PROVENANCE.txt
+          sha256sum blade bin/chaos_os bin/tc bin/strace bin/chaosblade-operator yaml/chaosblade-os-spec-1.8.3.yaml licenses/strace-COPYING licenses/strace-SOURCE > SHA256SUMS
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            -czf "$output/chaosblade-1.8.3-test-overlay-linux-arm64.tar.gz" .
+
+      - name: Upload ARM64 test overlay
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaosblade-1.8.3-test-overlay-linux-arm64
+          path: |
+            test-artifacts/chaosblade-1.8.3-test-overlay-linux-arm64.tar.gz
+            test-artifacts/blade-version-arm64.log
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
