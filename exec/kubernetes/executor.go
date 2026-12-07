@@ -50,7 +50,6 @@ func init() {
 	// disable printing of client-go logs
 	klog.InitFlags(nil)
 	flag.Set("v", "0")
-	flag.Parse()
 }
 
 type Executor struct{}
@@ -95,13 +94,13 @@ func QueryStatus(ctx context.Context, operation, kubeconfig, proxyURL, token str
 	if chaosblade.Status.Phase == v1alpha1.ClusterPhaseRunning {
 		if operation == QueryCreate {
 			statusResult := CreateStatusResult(uid, true, "", chaosblade.Status.ExpStatuses)
-			return spec.ReturnSuccess(statusResult), completed(operation, statusResult)
+			return spec.ReturnSuccess(statusResult), completed(operation, chaosblade.Status.Phase, statusResult)
 		}
 		errMsg := spec.UnexpectedStatus.Sprintf("destroyed", chaosblade.Status.Phase)
 		statusResult := CreateStatusResult(uid, false, errMsg, chaosblade.Status.ExpStatuses)
 		log.Errorf(ctx, "%s", errMsg)
 		return spec.ResponseFailWithResult(spec.UnexpectedStatus, statusResult, "running", chaosblade.Status.Phase),
-			completed(operation, statusResult)
+			completed(operation, chaosblade.Status.Phase, statusResult)
 	}
 	if chaosblade.Status.Phase == v1alpha1.ClusterPhaseDestroyed {
 		if operation == QueryCreate {
@@ -109,22 +108,23 @@ func QueryStatus(ctx context.Context, operation, kubeconfig, proxyURL, token str
 			statusResult := CreateStatusResult(uid, false, errMsg, chaosblade.Status.ExpStatuses)
 			log.Errorf(ctx, "%s", errMsg)
 			return spec.ResponseFailWithResult(spec.UnexpectedStatus, statusResult, "running", chaosblade.Status.Phase),
-				completed(operation, statusResult)
+				completed(operation, chaosblade.Status.Phase, statusResult)
 		}
 		statusResult := CreateStatusResult(uid, true, "", chaosblade.Status.ExpStatuses)
-		return spec.ReturnSuccess(statusResult), completed(operation, statusResult)
+		return spec.ReturnSuccess(statusResult), completed(operation, chaosblade.Status.Phase, statusResult)
 	}
 
 	statusResult := CreateStatusResult(uid, false, spec.UnexpectedStatus.Sprintf(operation, chaosblade.Status.Phase),
 		chaosblade.Status.ExpStatuses)
+	done := completed(operation, chaosblade.Status.Phase, statusResult)
 	log.Errorf(ctx, "%s", fmt.Sprintf("chaosblade result: %v", chaosblade.Status.ExpStatuses))
 	if len(statusResult.Statuses) > 0 {
 		statuses := statusResult.Statuses
 		if statuses[0].Code > 0 {
-			return spec.ResponseFail(statuses[0].Code, statusResult.Error, statusResult), completed(operation, statusResult)
+			return spec.ResponseFail(statuses[0].Code, statusResult.Error, statusResult), done
 		}
 	}
-	return spec.ResponseFail(spec.UnexpectedStatus.Code, statusResult.Error, statusResult), completed(operation, statusResult)
+	return spec.ResponseFail(spec.UnexpectedStatus.Code, statusResult.Error, statusResult), done
 }
 
 func (e *Executor) Exec(uid string, ctx context.Context, expModel *spec.ExpModel) *spec.Response {
@@ -466,12 +466,18 @@ func newClient(kubeConfig, proxyURL, token string) (client.Client, error) {
 	return client.New(clusterConfig, client.Options{Scheme: scheme})
 }
 
-func completed(operation string, statusResult StatusResult) bool {
-	if operation == QueryDestroy {
+func completed(operation string, phase v1alpha1.ClusterPhase, statusResult StatusResult) bool {
+	switch operation {
+	case QueryDestroy:
 		return statusResult.Success
+	case QueryCreate:
+		// The Operator can reserve child UIDs before it dispatches the experiment.
+		switch phase {
+		case v1alpha1.ClusterPhaseInitial, v1alpha1.ClusterPhaseInitialized, v1alpha1.ClusterPhaseUpdating:
+			return false
+		}
 	}
-	statuses := statusResult.Statuses
-	return statuses != nil && len(statuses) > 0
+	return len(statusResult.Statuses) > 0
 }
 
 func GetChaosBladeByName(name, kubeconfig, proxyURL, token string) (result *v1alpha1.ChaosBlade, err error) {
